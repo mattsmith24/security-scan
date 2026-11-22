@@ -12,8 +12,8 @@ use std::process::Command;
 
 use serde_json::Value;
 
-use super::cdxgen::is_dev_only;
 use super::identity::Identity;
+use super::sbom::is_dev_only;
 use super::{ScanError, output_path, run_streaming};
 use crate::config::Directory;
 
@@ -137,7 +137,7 @@ pub fn scan(
         })?;
     }
 
-    let vex_paths = vex_enabled.then(|| (vex_path.as_path(), vex_tmp.as_path()));
+    let vex_paths = vex_enabled.then_some((vex_path.as_path(), vex_tmp.as_path()));
 
     if let Err(error) = run(
         directory,

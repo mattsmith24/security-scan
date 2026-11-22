@@ -4,6 +4,7 @@ pub mod cdxgen;
 pub mod cve_bin_tool;
 pub mod ecosystems;
 pub mod identity;
+pub mod sbom;
 
 use std::collections::VecDeque;
 use std::io::{self, Read, Write};
@@ -59,6 +60,15 @@ pub enum ScanError {
 
     #[error("failed to parse {path}: {reason}")]
     Parse { path: PathBuf, reason: String },
+
+    #[error("{path} is not a CycloneDX SBOM the scanner can use: {reason}")]
+    InvalidSbom { path: PathBuf, reason: String },
+
+    #[error(
+        "{path} has components with neither a purl nor a CPE: {components}\n    \
+         cve-bin-tool skips a component it cannot identify, so their vulnerabilities would go unreported"
+    )]
+    UnidentifiedComponents { path: PathBuf, components: String },
 
     #[error("failed to write {path}: {source}")]
     Write {

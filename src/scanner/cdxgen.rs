@@ -5,14 +5,14 @@
 //! is the short hash of the project's current git commit, so an SBOM names
 //! exactly which revision was scanned.
 
-use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Command;
 
 use serde_json::Value;
 
 use super::identity::Identity;
+use super::sbom::{self, Sbom};
 use super::{ScanError, output_path, run_streaming};
 use crate::config::Directory;
 use crate::dates::{civil_from_days, format_rfc3339};
@@ -26,20 +26,6 @@ const OUTPUT_NAME: &str = "sbom.cdx.json";
 
 /// The manifest an npm project is expected to have.
 const NPM_MANIFEST: &str = "package.json";
-
-/// The SBOM cdxgen produced for a project.
-pub struct Sbom {
-    /// Where the SBOM was written.
-    pub path: PathBuf,
-    /// How many packages the SBOM describes.
-    pub components: usize,
-    /// How many of those are dev-only dependencies.
-    pub dev_components: usize,
-    /// Declared license -> number of packages under it, most common first.
-    pub licenses: Vec<(String, usize)>,
-    /// Package ecosystem (purl type) -> names of the packages that use it.
-    pub ecosystems: BTreeMap<String, Vec<String>>,
-}
 
 /// Generate a CycloneDX SBOM for a project with cdxgen.
 pub fn scan(
@@ -71,16 +57,9 @@ pub fn scan(
 
     run_cdxgen(project, &directory.kind, identity, &sbom_path)?;
 
-    let document = normalize(&sbom_path, identity)?;
-    let stats = Stats::of(&document);
+    normalize(&sbom_path, identity)?;
 
-    Ok(Sbom {
-        path: sbom_path,
-        components: stats.components,
-        dev_components: stats.dev_components,
-        licenses: stats.licenses,
-        ecosystems: stats.ecosystems,
-    })
+    sbom::read(&sbom_path)
 }
 
 /// Run cdxgen over a project, writing its SBOM to `output`.
@@ -147,8 +126,8 @@ fn run_cdxgen(
 /// commit, which keeps consecutive scans of the same revision byte-for-byte
 /// identical and so leaves any real change to the dependencies to show up
 /// as a difference.
-fn normalize(path: &Path, identity: &Identity) -> Result<Value, ScanError> {
-    let mut document: Value = read_json(path)?;
+fn normalize(path: &Path, identity: &Identity) -> Result<(), ScanError> {
+    let mut document: Value = sbom::read_json(path)?;
 
     if let Some(object) = document.as_object_mut() {
         object.insert(
@@ -163,8 +142,7 @@ fn normalize(path: &Path, identity: &Identity) -> Result<Value, ScanError> {
         normalize_summary(&mut document, &format_date(created_at));
     }
 
-    write_json(path, &document)?;
-    Ok(document)
+    write_json(path, &document)
 }
 
 /// Replace every timestamp in the document with the given one.
@@ -227,19 +205,6 @@ fn normalize_summary(document: &mut Value, created: &str) {
     }
 }
 
-/// Read a JSON document from `path`.
-fn read_json(path: &Path) -> Result<Value, ScanError> {
-    let text = std::fs::read_to_string(path).map_err(|source| ScanError::Read {
-        path: path.to_path_buf(),
-        source,
-    })?;
-
-    serde_json::from_str(&text).map_err(|source| ScanError::Parse {
-        path: path.to_path_buf(),
-        reason: source.to_string(),
-    })
-}
-
 /// Write a JSON document to `path`.
 fn write_json(path: &Path, document: &Value) -> Result<(), ScanError> {
     let mut text = serde_json::to_string_pretty(document).map_err(|source| ScanError::Parse {
@@ -293,128 +258,6 @@ const FNV_OFFSET: u128 = 0x6c62272e07bb014262b821756295c58d;
 
 /// The FNV-1a 128-bit prime.
 const FNV_PRIME: u128 = 0x0000000001000000000000000000013b;
-
-/// The counts a scan reports about the SBOM it produced.
-struct Stats {
-    /// How many packages the SBOM describes.
-    components: usize,
-    /// How many of those are dev-only dependencies.
-    dev_components: usize,
-    /// Declared license -> number of packages under it, most common first.
-    licenses: Vec<(String, usize)>,
-    /// Package ecosystem (purl type) -> names of the packages that use it.
-    ecosystems: BTreeMap<String, Vec<String>>,
-}
-
-impl Stats {
-    /// Count the components, dev-only components, licenses and ecosystems in
-    /// an SBOM.
-    fn of(document: &Value) -> Self {
-        let components = document
-            .get("components")
-            .and_then(Value::as_array)
-            .map_or(0, Vec::len);
-
-        let mut dev_components = 0;
-        let mut counts: BTreeMap<String, usize> = BTreeMap::new();
-        let mut ecosystems: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-
-        if let Some(components) = document.get("components").and_then(Value::as_array) {
-            for component in components {
-                if is_dev_only(component) {
-                    dev_components += 1;
-                }
-
-                for license in licenses_of(component) {
-                    *counts.entry(license).or_insert(0) += 1;
-                }
-
-                if let Some(ecosystem) = purl_type(component) {
-                    let name = component
-                        .get("name")
-                        .and_then(Value::as_str)
-                        .unwrap_or_default()
-                        .to_string();
-                    ecosystems.entry(ecosystem).or_default().insert(name);
-                }
-            }
-        }
-
-        let mut licenses: Vec<(String, usize)> = counts.into_iter().collect();
-        licenses.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-
-        let ecosystems = ecosystems
-            .into_iter()
-            .map(|(ecosystem, packages)| (ecosystem, packages.into_iter().collect()))
-            .collect();
-
-        Self {
-            components,
-            dev_components,
-            licenses,
-            ecosystems,
-        }
-    }
-}
-
-/// The purl type a component records, e.g. `npm` for
-/// `pkg:npm/%40scope/name@1.0.0`.
-///
-/// A component without a purl has no ecosystem of its own: cve-bin-tool
-/// matches it by CPE or by name, so there is no OSV ecosystem data for it to
-/// miss.
-fn purl_type(component: &Value) -> Option<String> {
-    let purl = component.get("purl").and_then(Value::as_str)?;
-    let rest = purl.strip_prefix("pkg:")?;
-    let purl_type = rest.split('/').next()?.trim();
-
-    if purl_type.is_empty() {
-        None
-    } else {
-        Some(purl_type.to_ascii_lowercase())
-    }
-}
-
-/// Whether cdxgen marked a component as a development-only dependency.
-///
-/// cdxgen records this as a `cdx:<type>:package:development` property.
-pub(crate) fn is_dev_only(component: &Value) -> bool {
-    component
-        .get("properties")
-        .and_then(Value::as_array)
-        .is_some_and(|properties| {
-            properties.iter().any(|property| {
-                property
-                    .get("name")
-                    .and_then(Value::as_str)
-                    .is_some_and(|name| name.ends_with(":package:development"))
-                    && property.get("value").and_then(Value::as_str) == Some("true")
-            })
-        })
-}
-
-/// The licenses declared by a component.
-fn licenses_of(component: &Value) -> Vec<String> {
-    let Some(licenses) = component.get("licenses").and_then(Value::as_array) else {
-        return Vec::new();
-    };
-
-    licenses
-        .iter()
-        .filter_map(|entry| {
-            if let Some(expression) = entry.get("expression").and_then(Value::as_str) {
-                return Some(expression.to_string());
-            }
-
-            let license = entry.get("license")?;
-            license
-                .get("id")
-                .or_else(|| license.get("name"))
-                .and_then(Value::as_str)
-                .map(str::to_string)
-        })
-        .collect()
-}
 
 /// The name of each month.
 const MONTHS: [&str; 12] = [
@@ -485,116 +328,6 @@ mod tests {
             serial_number("goalkeepr", "c0c4364"),
             serial_number("goalkeepr", "c0c4365")
         );
-    }
-
-    #[test]
-    fn recognises_dev_only_components() {
-        let dev = json!({
-            "name": "vitest",
-            "properties": [{"name": "cdx:npm:package:development", "value": "true"}]
-        });
-        let prod = json!({
-            "name": "svelte",
-            "properties": [{"name": "cdx:license:category", "value": "Permissive"}]
-        });
-
-        assert!(is_dev_only(&dev));
-        assert!(!is_dev_only(&prod));
-        assert!(!is_dev_only(&json!({})));
-    }
-
-    #[test]
-    fn reads_licenses_by_id_name_and_expression() {
-        let component = json!({
-            "licenses": [
-                {"license": {"id": "MIT"}},
-                {"license": {"name": "Custom"}},
-                {"expression": "MIT OR Apache-2.0"}
-            ]
-        });
-
-        assert_eq!(
-            licenses_of(&component),
-            vec!["MIT", "Custom", "MIT OR Apache-2.0"]
-        );
-    }
-
-    #[test]
-    fn components_without_licenses_are_skipped() {
-        assert!(licenses_of(&json!({})).is_empty());
-        assert!(licenses_of(&json!({"licenses": []})).is_empty());
-    }
-
-    #[test]
-    fn counts_components_and_licenses() {
-        let document = json!({
-            "components": [
-                {"name": "a", "licenses": [{"license": {"id": "MIT"}}]},
-                {
-                    "name": "b",
-                    "licenses": [{"license": {"id": "MIT"}}],
-                    "properties": [{"name": "cdx:npm:package:development", "value": "true"}]
-                },
-                {"name": "c", "licenses": [{"license": {"id": "ISC"}}]}
-            ]
-        });
-
-        let stats = Stats::of(&document);
-        assert_eq!(stats.components, 3);
-        assert_eq!(stats.dev_components, 1);
-        assert_eq!(
-            stats.licenses,
-            vec![("MIT".to_string(), 2), ("ISC".to_string(), 1)]
-        );
-    }
-
-    #[test]
-    fn collects_the_ecosystems_and_packages_in_an_sbom() {
-        let document = json!({
-            "components": [
-                {"name": "a", "purl": "pkg:npm/a@1.0.0"},
-                {"name": "b", "purl": "pkg:npm/%40scope/b@2.0.0"},
-                {"name": "c", "purl": "pkg:pypi/c@3.0.0"},
-                {"name": "d", "purl": "pkg:deb/debian/d@4.0.0"}
-            ]
-        });
-
-        let stats = Stats::of(&document);
-        assert_eq!(
-            stats.ecosystems,
-            BTreeMap::from([
-                ("deb".to_string(), vec!["d".to_string()]),
-                ("npm".to_string(), vec!["a".to_string(), "b".to_string()]),
-                ("pypi".to_string(), vec!["c".to_string()])
-            ])
-        );
-    }
-
-    #[test]
-    fn components_without_a_purl_have_no_ecosystem() {
-        let document = json!({
-            "components": [
-                {"name": "a"},
-                {"name": "b", "purl": ""},
-                {"name": "c", "purl": "not-a-purl"}
-            ]
-        });
-
-        assert!(Stats::of(&document).ecosystems.is_empty());
-    }
-
-    #[test]
-    fn reads_a_purls_ecosystem() {
-        assert_eq!(
-            purl_type(&json!({"purl": "pkg:npm/%40scope/name@1.0.0"})),
-            Some("npm".to_string())
-        );
-        assert_eq!(
-            purl_type(&json!({"purl": "pkg:golang/example.com/mod@v1.0.0"})),
-            Some("golang".to_string())
-        );
-        assert_eq!(purl_type(&json!({"purl": "pkg:/name@1.0.0"})), None);
-        assert_eq!(purl_type(&json!({})), None);
     }
 
     #[test]
