@@ -1,7 +1,8 @@
 //! CVE scanning with cve-bin-tool.
 //!
-//! The SBOM produced by cdxgen is handed to cve-bin-tool, which matches the
-//! packages in it against its CVE database and writes a JSON report of the
+//! A project's SBOM, whether cdxgen generated it or the user wrote it as a
+//! premade document, is handed to cve-bin-tool, which matches the packages in
+//! it against its CVE database and writes a JSON report of the
 //! vulnerabilities it found. Nothing here talks to an advisory service the
 //! way `npm audit` does: the data comes from the SBOM and from cve-bin-tool's
 //! own database.
@@ -14,7 +15,7 @@ use serde_json::Value;
 
 use super::identity::Identity;
 use super::sbom::is_dev_only;
-use super::{ScanError, output_path, run_streaming};
+use super::{ScanError, run_streaming};
 use crate::config::Directory;
 
 /// The program cve-bin-tool is run with, unless `CVE_BIN_TOOL_PATH` names
@@ -93,6 +94,10 @@ impl Cve {
 
 /// Scan an SBOM for known vulnerabilities with cve-bin-tool.
 ///
+/// `out_dir` is where the report and VEX are written. The caller chooses it,
+/// so a premade SBOM can go somewhere other than the directory its source
+/// file sits in.
+///
 /// `osv_ecosystems` limits which OSV ecosystems cve-bin-tool downloads. It is
 /// empty when the config does not filter the OSV source.
 ///
@@ -102,16 +107,15 @@ impl Cve {
 /// callers can still see why something was dismissed.
 pub fn scan(
     directory: &Directory,
-    output_dir: &Path,
+    out_dir: &Path,
     identity: &Identity,
     sbom: &Path,
     base_dir: &Path,
     osv_ecosystems: &[String],
     vex_enabled: bool,
 ) -> Result<CveScan, ScanError> {
-    let out_dir = output_path(output_dir, &directory.path);
-    std::fs::create_dir_all(&out_dir).map_err(|source| ScanError::Write {
-        path: out_dir.clone(),
+    std::fs::create_dir_all(out_dir).map_err(|source| ScanError::Write {
+        path: out_dir.to_path_buf(),
         source,
     })?;
     let report_path = out_dir.join(OUTPUT_NAME);

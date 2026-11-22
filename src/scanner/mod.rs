@@ -11,6 +11,7 @@ use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
 
+use serde_json::Value;
 use thiserror::Error;
 
 use crate::config::Directory;
@@ -24,7 +25,7 @@ use identity::Identity;
 pub struct ScanReport {
     /// The project's name, as recorded in its SBOM.
     pub name: String,
-    /// The directory that was scanned.
+    /// The directory, or premade SBOM file, that was scanned.
     pub directory: PathBuf,
     /// The kind of project it was recognised as.
     pub kind: String,
@@ -50,6 +51,9 @@ pub enum ScanError {
 
     #[error("{dir} is not a directory")]
     MissingDirectory { dir: PathBuf },
+
+    #[error("the SBOM {path} is missing or is not a file")]
+    MissingSbom { path: PathBuf },
 
     #[error("failed to read {path}: {source}")]
     Read {
@@ -102,8 +106,14 @@ pub enum ScanError {
     FilteredEcosystems { ecosystems: String },
 }
 
-/// Scan one configured directory, writing its SBOM and CVE report into
-/// `output_dir`.
+/// The project type whose SBOM the user writes instead of cdxgen.
+const PREMADE: &str = "premade";
+
+/// Scan one configured directory, writing its CVE report into `output_dir`.
+///
+/// A generated project has cdxgen write an SBOM and is scanned from that. A
+/// `premade` entry names an SBOM file instead, which is read where it is: the
+/// scanner never copies or rewrites it.
 ///
 /// `base_dir` is the directory the scanner itself lives in: cve-bin-tool is
 /// run from there, so that it picks up the virtual environment holding it.
@@ -127,11 +137,34 @@ pub fn scan(
         });
     }
 
-    let identity = Identity::of(&directory.path, directory.name.as_deref());
+    let (identity, sbom, out_dir) = if directory.kind == PREMADE {
+        if !directory.path.is_file() {
+            return Err(ScanError::MissingSbom {
+                path: directory.path.clone(),
+            });
+        }
 
-    let step = Step::start("generating SBOM with cdxgen");
-    let sbom = cdxgen::scan(directory, output_dir, &identity)?;
-    step.finish(format!("SBOM: {} packages", sbom.components));
+        let sbom = sbom::read(&directory.path)?;
+        let identity = premade_identity(directory, &sbom.document);
+        // A premade project gets its own subtree so that it cannot collide
+        // with a generated project whose source directory has the same name.
+        let out_dir = output_dir.join(PREMADE).join(sanitize(&identity.name));
+
+        Step::start("reading the premade SBOM")
+            .finish(format!("SBOM: {} packages", sbom.components));
+
+        (identity, sbom, out_dir)
+    } else {
+        let identity = Identity::of(&directory.path, directory.name.as_deref());
+
+        let step = Step::start("generating SBOM with cdxgen");
+        let sbom = cdxgen::scan(directory, output_dir, &identity)?;
+        step.finish(format!("SBOM: {} packages", sbom.components));
+
+        let out_dir = output_path(output_dir, &directory.path);
+
+        (identity, sbom, out_dir)
+    };
 
     let filtered = ecosystems::filtered(&sbom.ecosystems, osv_ecosystems);
     if !filtered.is_empty() {
@@ -147,7 +180,7 @@ pub fn scan(
     let step = Step::start("scanning the SBOM for vulnerabilities with cve-bin-tool");
     let cves = cve_bin_tool::scan(
         directory,
-        output_dir,
+        &out_dir,
         &identity,
         &sbom.path,
         base_dir,
@@ -159,7 +192,9 @@ pub fn scan(
         count => format!("{count} vulnerabilities found"),
     });
 
-    let mut outputs = vec![sbom.path, cves.report.clone()];
+    // The source SBOM comes first so that a premade scan shows what it read;
+    // it is not copied into the output directory.
+    let mut outputs = vec![sbom.path.clone(), cves.report.clone()];
     if let Some(vex) = &cves.vex {
         outputs.push(vex.clone());
     }
@@ -175,6 +210,48 @@ pub fn scan(
         licenses: sbom.licenses,
         cves: cves.cves,
     })
+}
+
+/// The identity of a premade project, taken from its SBOM rather than git.
+///
+/// The config's name wins, then the name in `metadata.component`, then the
+/// SBOM file's stem. The version is the one in `metadata.component`, or
+/// `unknown`: there is no revision to derive it from.
+fn premade_identity(directory: &Directory, document: &Value) -> Identity {
+    let component = document
+        .get("metadata")
+        .and_then(|metadata| metadata.get("component"));
+
+    let name = directory
+        .name
+        .clone()
+        .or_else(|| {
+            component
+                .and_then(|component| component.get("name"))
+                .and_then(Value::as_str)
+                .filter(|name| !name.trim().is_empty())
+                .map(str::to_string)
+        })
+        .or_else(|| {
+            directory
+                .path
+                .file_stem()
+                .map(|name| name.to_string_lossy().into_owned())
+        })
+        .unwrap_or_else(|| "project".to_string());
+
+    let version = component
+        .and_then(|component| component.get("version"))
+        .and_then(Value::as_str)
+        .filter(|version| !version.trim().is_empty())
+        .unwrap_or("unknown")
+        .to_string();
+
+    Identity {
+        name,
+        version,
+        created_at: None,
+    }
 }
 
 /// A command that ran, and the end of its error output.
@@ -289,7 +366,101 @@ fn sanitize(name: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use serde_json::json;
+
     use super::*;
+
+    /// Serialises the tests that point the scanner at stand-in programs.
+    static PROGRAMS: Mutex<()> = Mutex::new(());
+
+    /// A directory that is removed when the test ends.
+    struct TempDir {
+        path: PathBuf,
+    }
+
+    impl TempDir {
+        fn new() -> Self {
+            static NEXT: AtomicU64 = AtomicU64::new(0);
+
+            let path = std::env::temp_dir().join(format!(
+                "security-scan-scanner-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            std::fs::create_dir_all(&path).unwrap();
+
+            Self { path }
+        }
+
+        fn path(&self) -> &Path {
+            &self.path
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.path);
+        }
+    }
+
+    /// Removes a program override when the test ends, even if it panics.
+    struct EnvGuard(&'static str);
+
+    impl Drop for EnvGuard {
+        fn drop(&mut self) {
+            // The tests that set these variables hold PROGRAMS, and nothing
+            // else in this process reads or writes them.
+            unsafe { std::env::remove_var(self.0) };
+        }
+    }
+
+    fn set_program(name: &'static str, path: &Path) -> EnvGuard {
+        unsafe { std::env::set_var(name, path) };
+        EnvGuard(name)
+    }
+
+    #[cfg(unix)]
+    fn executable(path: &Path, contents: &str) {
+        use std::os::unix::fs::PermissionsExt;
+
+        std::fs::write(path, contents).unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    /// A minimal valid premade SBOM naming a Node.js runtime.
+    fn valid_sbom() -> Value {
+        json!({
+            "bomFormat": "CycloneDX",
+            "specVersion": "1.5",
+            "version": 1,
+            "serialNumber": "urn:uuid:3e671687-395b-41f5-a30f-a58921a69b79",
+            "metadata": {
+                "component": {"type": "application", "name": "host", "version": "24.15.0"}
+            },
+            "components": [{
+                "type": "application",
+                "name": "node",
+                "version": "24.15.0",
+                "cpe": "cpe:2.3:a:nodejs:node.js:24.15.0:*:*:*:*:*:*:*"
+            }]
+        })
+    }
+
+    /// Write an SBOM into `dir` and configure it as a premade project.
+    fn premade(dir: &TempDir, file: &str, document: &Value) -> Directory {
+        let path = dir.path().join(file);
+        std::fs::write(&path, serde_json::to_string_pretty(document).unwrap()).unwrap();
+
+        Directory {
+            path,
+            kind: "premade".to_string(),
+            name: None,
+            vendor: None,
+        }
+    }
 
     #[test]
     fn output_paths_include_parent_and_name() {
@@ -341,5 +512,209 @@ mod tests {
         let bytes = tail.into_bytes();
         assert_eq!(bytes.len(), TAIL_BYTES);
         assert!(bytes.ends_with(b"end"));
+    }
+
+    #[test]
+    fn premade_identity_comes_from_the_sbom() {
+        let directory = Directory {
+            path: PathBuf::from("/srv/premade/host.cdx.json"),
+            kind: "premade".to_string(),
+            name: None,
+            vendor: None,
+        };
+        let document = valid_sbom();
+
+        let identity = premade_identity(&directory, &document);
+
+        assert_eq!(identity.name, "host");
+        assert_eq!(identity.version, "24.15.0");
+        assert_eq!(identity.created_at, None);
+    }
+
+    #[test]
+    fn premade_identity_prefers_the_configured_name() {
+        let directory = Directory {
+            path: PathBuf::from("/srv/premade/host.cdx.json"),
+            kind: "premade".to_string(),
+            name: Some("keeper".to_string()),
+            vendor: None,
+        };
+
+        assert_eq!(premade_identity(&directory, &valid_sbom()).name, "keeper");
+    }
+
+    #[test]
+    fn premade_identity_falls_back_to_the_file_stem_and_unknown_version() {
+        let directory = Directory {
+            path: PathBuf::from("/srv/premade/host.cdx.json"),
+            kind: "premade".to_string(),
+            name: None,
+            vendor: None,
+        };
+
+        let identity = premade_identity(&directory, &json!({}));
+
+        assert_eq!(identity.name, "host.cdx");
+        assert_eq!(identity.version, "unknown");
+    }
+
+    #[test]
+    fn a_premade_scan_needs_a_file() {
+        let dir = TempDir::new();
+        let output = dir.path().join("out");
+
+        let missing = Directory {
+            path: dir.path().join("missing.cdx.json"),
+            kind: "premade".to_string(),
+            name: None,
+            vendor: None,
+        };
+        let error = scan(&missing, &output, dir.path(), &[], false).unwrap_err();
+        assert!(matches!(error, ScanError::MissingSbom { .. }));
+        assert!(error.to_string().contains("missing.cdx.json"), "{error}");
+
+        let directory = Directory {
+            path: dir.path().to_path_buf(),
+            kind: "premade".to_string(),
+            name: None,
+            vendor: None,
+        };
+        let error = scan(&directory, &output, dir.path(), &[], false).unwrap_err();
+        assert!(matches!(error, ScanError::MissingSbom { .. }));
+    }
+
+    #[test]
+    fn a_premade_scan_rejects_invalid_json() {
+        let dir = TempDir::new();
+        let path = dir.path().join("broken.cdx.json");
+        std::fs::write(&path, "{not json").unwrap();
+        let directory = Directory {
+            path,
+            kind: "premade".to_string(),
+            name: None,
+            vendor: None,
+        };
+
+        let error = scan(&directory, &dir.path().join("out"), dir.path(), &[], false).unwrap_err();
+
+        assert!(matches!(error, ScanError::Parse { .. }));
+    }
+
+    #[test]
+    fn a_premade_scan_rejects_an_sbom_without_a_serial_number() {
+        let dir = TempDir::new();
+        let mut document = valid_sbom();
+        document.as_object_mut().unwrap().remove("serialNumber");
+        let directory = premade(&dir, "host.cdx.json", &document);
+
+        let error = scan(&directory, &dir.path().join("out"), dir.path(), &[], false).unwrap_err();
+
+        assert!(matches!(error, ScanError::InvalidSbom { .. }));
+        assert!(error.to_string().contains("serialNumber"), "{error}");
+    }
+
+    #[test]
+    fn a_premade_scan_names_unidentified_components() {
+        let dir = TempDir::new();
+        let mut document = valid_sbom();
+        document["components"] = json!([{"type": "application", "name": "openssl"}]);
+        let directory = premade(&dir, "host.cdx.json", &document);
+
+        let error = scan(&directory, &dir.path().join("out"), dir.path(), &[], false).unwrap_err();
+
+        assert!(matches!(error, ScanError::UnidentifiedComponents { .. }));
+        assert!(error.to_string().contains("openssl"), "{error}");
+    }
+
+    #[test]
+    fn a_premade_scan_applies_the_osv_filter() {
+        let dir = TempDir::new();
+        let mut document = valid_sbom();
+        document["components"] = json!([{
+            "type": "application",
+            "name": "nodejs",
+            "purl": "pkg:deb/debian/nodejs@24.15.0"
+        }]);
+        let directory = premade(&dir, "host.cdx.json", &document);
+
+        let error = scan(
+            &directory,
+            &dir.path().join("out"),
+            dir.path(),
+            &["npm".to_string()],
+            false,
+        )
+        .unwrap_err();
+
+        assert!(matches!(error, ScanError::FilteredEcosystems { .. }));
+        assert!(error.to_string().contains("deb"), "{error}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn scans_a_premade_sbom_without_cdxgen() {
+        let _guard = PROGRAMS.lock().unwrap_or_else(|error| error.into_inner());
+
+        let dir = TempDir::new();
+        let source = dir.path().join("host.cdx.json");
+        let original = serde_json::to_string_pretty(&valid_sbom()).unwrap();
+        std::fs::write(&source, &original).unwrap();
+
+        // cdxgen leaves a marker if it is ever run, so the test can prove
+        // that a premade scan does not generate an SBOM.
+        let marker = dir.path().join("cdxgen-ran");
+        let cdxgen = dir.path().join("cdxgen");
+        executable(
+            &cdxgen,
+            &format!("#!/bin/sh\ntouch '{}'\nexit 1\n", marker.display()),
+        );
+
+        let cve_bin_tool = dir.path().join("cve-bin-tool");
+        executable(
+            &cve_bin_tool,
+            "#!/bin/sh\n\
+             out=\"\"\n\
+             vex=\"\"\n\
+             while [ \"$#\" -gt 0 ]; do\n\
+                 case \"$1\" in\n\
+                     --output-file) shift; out=\"$1\" ;;\n\
+                     --vex-output) shift; vex=\"$1\" ;;\n\
+                 esac\n\
+                 shift\n\
+             done\n\
+             printf '[]\\n' > \"$out\"\n\
+             if [ -n \"$vex\" ]; then printf '{}\\n' > \"$vex\"; fi\n",
+        );
+
+        let _cdxgen = set_program("CDXGEN_PATH", &cdxgen);
+        let _cve = set_program("CVE_BIN_TOOL_PATH", &cve_bin_tool);
+
+        let directory = Directory {
+            path: source.clone(),
+            kind: "premade".to_string(),
+            name: None,
+            vendor: None,
+        };
+        let output = dir.path().join("out");
+
+        let report = scan(&directory, &output, dir.path(), &[], true).unwrap();
+
+        assert_eq!(report.name, "host");
+        assert_eq!(report.components, 1);
+        assert_eq!(report.outputs[0], source, "the source SBOM is an output");
+        assert_eq!(report.report, output.join("premade/host/cve-report.json"));
+        assert_eq!(
+            report.outputs.last().unwrap(),
+            &output.join("premade/host/vex.cdx.json")
+        );
+        assert!(report.report.is_file());
+        assert!(report.outputs.last().unwrap().is_file());
+        assert!(!output.join("premade/host/sbom.cdx.json").exists());
+        assert!(!marker.exists(), "cdxgen must not run for a premade SBOM");
+        assert_eq!(
+            std::fs::read_to_string(&source).unwrap(),
+            original,
+            "the source SBOM must be read in place"
+        );
     }
 }

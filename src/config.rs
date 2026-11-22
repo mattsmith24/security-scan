@@ -72,17 +72,20 @@ struct EmailSettings {
 /// A single entry of the `directories` list.
 #[derive(Debug, Clone, Deserialize)]
 pub struct Directory {
-    /// Path to the directory to scan. Relative paths are resolved against the
-    /// directory containing the config file.
+    /// Path to the directory to scan, or to the SBOM file when the type is
+    /// `premade`. Relative paths are resolved against the directory
+    /// containing the config file.
     pub path: PathBuf,
 
-    /// The kind of project in this directory, e.g. `rust` or `python`. This
-    /// is the project type cdxgen is asked to scan for.
+    /// The kind of project this is, e.g. `rust` or `python`, which is the
+    /// project type cdxgen is asked to scan for. `premade` means `path` is a
+    /// CycloneDX SBOM the scanner reads instead of generating one.
     #[serde(rename = "type")]
     pub kind: String,
 
-    /// The name to record for the project in its SBOM. Defaults to the name
-    /// of the directory being scanned.
+    /// The name to record for the project. Defaults to the name of the
+    /// directory being scanned, or to the SBOM's own name for a premade
+    /// project.
     #[serde(default)]
     pub name: Option<String>,
 
@@ -569,6 +572,40 @@ type = "python"
         assert_eq!(config.directories.len(), 2);
         assert_eq!(config.directories[0].kind, "rust");
         assert_eq!(config.directories[1].kind, "python");
+    }
+
+    #[test]
+    fn resolves_a_premade_sbom_path_against_the_config_directory() {
+        let (dir, path) = write_config(
+            r#"
+[[directories]]
+path = "premade/host.cdx.json"
+type = "premade"
+name = "host"
+vendor = "matt"
+"#,
+        );
+
+        let config = Config::load(&path).unwrap();
+        let directory = &config.directories[0];
+
+        assert_eq!(directory.kind, "premade");
+        assert_eq!(directory.path, dir.path().join("premade/host.cdx.json"));
+        assert_eq!(directory.name.as_deref(), Some("host"));
+        assert_eq!(directory.vendor.as_deref(), Some("matt"));
+    }
+
+    #[test]
+    fn a_directory_entry_needs_a_path() {
+        let (_dir, path) = write_config(
+            r#"
+[[directories]]
+type = "premade"
+"#,
+        );
+
+        let error = Config::load(&path).unwrap_err();
+        assert!(matches!(error, ConfigError::Parse { .. }));
     }
 
     #[test]

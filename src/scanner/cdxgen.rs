@@ -1,9 +1,12 @@
 //! SBOM generation with cdxgen.
 //!
-//! Every configured project is handed to `cdxgen`, which reads the project's
+//! A generated project is handed to `cdxgen`, which reads the project's
 //! manifests and lockfiles and writes a CycloneDX SBOM. The project version
 //! is the short hash of the project's current git commit, so an SBOM names
 //! exactly which revision was scanned.
+//!
+//! A `premade` project skips this module: its SBOM is written by the user and
+//! is read in place.
 
 use std::ffi::OsStr;
 use std::path::Path;
