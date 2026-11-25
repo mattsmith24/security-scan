@@ -7,8 +7,8 @@ use security_scan::config::Config;
 use security_scan::data_sources::{self, Report};
 use security_scan::email::{self, ProjectSummary};
 use security_scan::progress;
-use security_scan::sbom_helper;
-use security_scan::scanner::{self, ScanError, cve_bin_tool, cve_bin_tool::Cve, sbom};
+use security_scan::sbom_editor::{self, Editor};
+use security_scan::scanner::{self, ScanError, cve_bin_tool, cve_bin_tool::Cve};
 use security_scan::triage;
 
 const USAGE: &str = "\
@@ -437,11 +437,10 @@ fn triage_command(args: &[OsString]) -> ExitCode {
     }
 }
 
-/// Search cve-bin-tool's database for the components of a premade SBOM.
+/// Edit a premade SBOM, searching cve-bin-tool's database for identifiers.
 ///
-/// The SBOM is only read, not edited: until the interactive editor exists,
-/// this is a way to find out which CPE or purl a package should be written
-/// as.
+/// The SBOM belongs to the user and is edited in place. The database is only
+/// read: it says which CPE or purl a package should be written as.
 fn sbom_command(args: &[OsString]) -> ExitCode {
     let mut args = args.iter();
 
@@ -489,8 +488,9 @@ fn sbom_command(args: &[OsString]) -> ExitCode {
         }
     };
 
-    let document = match sbom::read(&path) {
-        Ok(document) => document,
+    let new = !path.exists();
+    let mut editor = match Editor::open(&path) {
+        Ok(editor) => editor,
         Err(error) => {
             eprintln!("error: {error}");
             return ExitCode::FAILURE;
@@ -500,110 +500,37 @@ fn sbom_command(args: &[OsString]) -> ExitCode {
     let database = data_sources::database(&config.cache_dir());
     if !database.is_file() {
         eprintln!(
-            "error: no vulnerability database at {}; run a scan first so that \
-             cve-bin-tool downloads one",
+            "note: no vulnerability database at {}; searches are unavailable \
+             until a scan downloads one",
             database.display()
         );
-        return ExitCode::FAILURE;
     }
 
-    let noun = if document.components == 1 {
-        "component"
+    if new {
+        println!("sbom: {} (new)", path.display());
     } else {
-        "components"
-    };
-    println!(
-        "sbom: {} ({} {noun})",
-        document.path.display(),
-        document.components
-    );
-    println!("search cve-bin-tool's database for a package name; quit to exit.");
+        let components = editor.components().len();
+        let noun = if components == 1 {
+            "component"
+        } else {
+            "components"
+        };
+        println!("sbom: {} ({components} {noun})", path.display());
+    }
+    println!("add a package, list, remove or quit.");
     println!();
 
-    match search_loop(&database) {
+    let stdin = std::io::stdin();
+    let mut input = stdin.lock();
+    let stdout = std::io::stdout();
+    let mut output = stdout.lock();
+
+    match sbom_editor::run(&mut editor, &database, &mut input, &mut output) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
-            eprintln!("error: failed to read input: {error}");
+            eprintln!("error: {error}");
             ExitCode::FAILURE
         }
-    }
-}
-
-/// Read package names from the terminal and print what the database offers.
-fn search_loop(database: &Path) -> std::io::Result<()> {
-    loop {
-        print!("> ");
-        std::io::stdout().flush()?;
-
-        let mut input = String::new();
-        if std::io::stdin().read_line(&mut input)? == 0 {
-            break;
-        }
-
-        let query = input.trim();
-        if query.is_empty() {
-            continue;
-        }
-
-        if matches!(query.to_ascii_lowercase().as_str(), "quit" | "exit" | "q") {
-            break;
-        }
-
-        match sbom_helper::search(database, query) {
-            Ok(candidates) => print_candidates(&candidates),
-            Err(error) => eprintln!("error: {error}"),
-        }
-    }
-
-    Ok(())
-}
-
-/// List what a search found, best matches first.
-///
-/// CPEs come before purls because cve-bin-tool prefers a CPE when a component
-/// carries both, and because a purl only finds anything when `purl2cpe` has a
-/// mapping for it.
-fn print_candidates(candidates: &sbom_helper::Candidates) {
-    if candidates.is_empty() {
-        println!("  no matches");
-        return;
-    }
-
-    let mut index = 0;
-
-    for candidate in candidates.cpes.iter().take(sbom_helper::SHOWN) {
-        index += 1;
-        println!(
-            "  {index:>2}) {:<36} {} CVEs",
-            candidate.describe(),
-            candidate.cves
-        );
-    }
-
-    if candidates.cpes.len() > sbom_helper::SHOWN {
-        println!(
-            "      ... and {} more CPEs",
-            candidates.cpes.len() - sbom_helper::SHOWN
-        );
-    }
-
-    for candidate in candidates.purls.iter().take(sbom_helper::SHOWN) {
-        index += 1;
-        println!(
-            "  {index:>2}) {:<36} {} mappings",
-            candidate.describe(),
-            candidate.mappings
-        );
-        if let Some(warning) = candidate.distro_warning() {
-            println!("      {warning}");
-        }
-    }
-
-    if candidates.purls.len() > sbom_helper::SHOWN {
-        println!(
-            "      ... and {} more purls",
-            candidates.purls.len() - sbom_helper::SHOWN
-        );
     }
 }
 

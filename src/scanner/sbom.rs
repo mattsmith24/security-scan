@@ -160,7 +160,7 @@ fn has_identifier(component: &Value) -> bool {
 }
 
 /// Whether a string looks like a package URL, e.g. `pkg:npm/%40scope/name@1.0.0`.
-fn is_valid_purl(purl: &str) -> bool {
+pub(crate) fn is_valid_purl(purl: &str) -> bool {
     let Some(rest) = purl.strip_prefix("pkg:") else {
         return false;
     };
@@ -174,7 +174,7 @@ fn is_valid_purl(purl: &str) -> bool {
 
 /// Whether a string looks like a CPE, either the 2.3 binding or the older URI
 /// form.
-fn is_valid_cpe(cpe: &str) -> bool {
+pub(crate) fn is_valid_cpe(cpe: &str) -> bool {
     if let Some(rest) = cpe.strip_prefix("cpe:/") {
         return !rest.trim().is_empty();
     }
@@ -189,7 +189,7 @@ fn is_valid_cpe(cpe: &str) -> bool {
 }
 
 /// Split CPE fields on colons that are not escaped with a backslash.
-fn cpe_fields(text: &str) -> Vec<&str> {
+pub(crate) fn cpe_fields(text: &str) -> Vec<&str> {
     let mut fields = Vec::new();
     let mut start = 0;
     let mut escaped = false;

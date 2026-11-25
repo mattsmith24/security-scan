@@ -11,3 +11,4 @@ serde = { version = "1.0.229", features = ["derive"] }
 serde_json = { version = "1.0.154", features = ["preserve_order"] }
 thiserror = "2.0.21"
 toml = "1.2.1"
+uuid = { version = "1.29.1", features = ["v4"] }
