@@ -7,13 +7,15 @@ use security_scan::config::Config;
 use security_scan::data_sources::{self, Report};
 use security_scan::email::{self, ProjectSummary};
 use security_scan::progress;
-use security_scan::scanner::{self, ScanError, cve_bin_tool, cve_bin_tool::Cve};
+use security_scan::sbom_helper;
+use security_scan::scanner::{self, ScanError, cve_bin_tool, cve_bin_tool::Cve, sbom};
 use security_scan::triage;
 
 const USAGE: &str = "\
 usage: security-scan [config.toml] [output-dir] [--no-email]
        security-scan [config.toml] [output-dir] [--email-dry-run]
-       security-scan triage <project> [--config config.toml] [--output output-dir]";
+       security-scan triage <project> [--config config.toml] [--output output-dir]
+       security-scan sbom <file> [--config config.toml]";
 
 /// How a scan run should handle email.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -41,6 +43,7 @@ struct ScanMode {
 enum Mode {
     Scan(ScanMode),
     Triage,
+    Sbom,
     Help,
 }
 
@@ -50,6 +53,7 @@ fn main() -> ExitCode {
     match parse_mode(&args) {
         Ok(Mode::Scan(scan)) => scan_command(scan),
         Ok(Mode::Triage) => triage_command(&args[1..]),
+        Ok(Mode::Sbom) => sbom_command(&args[1..]),
         Ok(Mode::Help) => {
             println!("{USAGE}");
             ExitCode::SUCCESS
@@ -68,6 +72,10 @@ fn main() -> ExitCode {
 fn parse_mode(args: &[OsString]) -> Result<Mode, String> {
     if args.first().and_then(|arg| arg.to_str()) == Some("triage") {
         return Ok(Mode::Triage);
+    }
+
+    if args.first().and_then(|arg| arg.to_str()) == Some("sbom") {
+        return Ok(Mode::Sbom);
     }
 
     let mut config = None;
@@ -429,6 +437,176 @@ fn triage_command(args: &[OsString]) -> ExitCode {
     }
 }
 
+/// Search cve-bin-tool's database for the components of a premade SBOM.
+///
+/// The SBOM is only read, not edited: until the interactive editor exists,
+/// this is a way to find out which CPE or purl a package should be written
+/// as.
+fn sbom_command(args: &[OsString]) -> ExitCode {
+    let mut args = args.iter();
+
+    let mut file = None;
+    let mut config_path = PathBuf::from("config.toml");
+
+    while let Some(arg) = args.next() {
+        match arg.to_str() {
+            Some("--config") => match args.next() {
+                Some(path) => config_path = PathBuf::from(path),
+                None => {
+                    eprintln!("error: --config needs a path\n{USAGE}");
+                    return ExitCode::FAILURE;
+                }
+            },
+            Some("-h" | "--help") => {
+                println!("{USAGE}");
+                return ExitCode::SUCCESS;
+            }
+            Some(flag) if flag.starts_with('-') => {
+                eprintln!("error: unknown option {flag}\n{USAGE}");
+                return ExitCode::FAILURE;
+            }
+            _ if file.is_none() => file = Some(PathBuf::from(arg)),
+            _ => {
+                eprintln!(
+                    "error: unexpected argument {}\n{USAGE}",
+                    arg.to_string_lossy()
+                );
+                return ExitCode::FAILURE;
+            }
+        }
+    }
+
+    let Some(path) = file else {
+        eprintln!("error: sbom needs an SBOM file\n{USAGE}");
+        return ExitCode::FAILURE;
+    };
+
+    let config = match Config::load(&config_path) {
+        Ok(config) => config,
+        Err(error) => {
+            eprintln!("error: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let document = match sbom::read(&path) {
+        Ok(document) => document,
+        Err(error) => {
+            eprintln!("error: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let database = data_sources::database(&config.cache_dir());
+    if !database.is_file() {
+        eprintln!(
+            "error: no vulnerability database at {}; run a scan first so that \
+             cve-bin-tool downloads one",
+            database.display()
+        );
+        return ExitCode::FAILURE;
+    }
+
+    let noun = if document.components == 1 {
+        "component"
+    } else {
+        "components"
+    };
+    println!(
+        "sbom: {} ({} {noun})",
+        document.path.display(),
+        document.components
+    );
+    println!("search cve-bin-tool's database for a package name; quit to exit.");
+    println!();
+
+    match search_loop(&database) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("error: failed to read input: {error}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// Read package names from the terminal and print what the database offers.
+fn search_loop(database: &Path) -> std::io::Result<()> {
+    loop {
+        print!("> ");
+        std::io::stdout().flush()?;
+
+        let mut input = String::new();
+        if std::io::stdin().read_line(&mut input)? == 0 {
+            break;
+        }
+
+        let query = input.trim();
+        if query.is_empty() {
+            continue;
+        }
+
+        if matches!(query.to_ascii_lowercase().as_str(), "quit" | "exit" | "q") {
+            break;
+        }
+
+        match sbom_helper::search(database, query) {
+            Ok(candidates) => print_candidates(&candidates),
+            Err(error) => eprintln!("error: {error}"),
+        }
+    }
+
+    Ok(())
+}
+
+/// List what a search found, best matches first.
+///
+/// CPEs come before purls because cve-bin-tool prefers a CPE when a component
+/// carries both, and because a purl only finds anything when `purl2cpe` has a
+/// mapping for it.
+fn print_candidates(candidates: &sbom_helper::Candidates) {
+    if candidates.is_empty() {
+        println!("  no matches");
+        return;
+    }
+
+    let mut index = 0;
+
+    for candidate in candidates.cpes.iter().take(sbom_helper::SHOWN) {
+        index += 1;
+        println!(
+            "  {index:>2}) {:<36} {} CVEs",
+            candidate.describe(),
+            candidate.cves
+        );
+    }
+
+    if candidates.cpes.len() > sbom_helper::SHOWN {
+        println!(
+            "      ... and {} more CPEs",
+            candidates.cpes.len() - sbom_helper::SHOWN
+        );
+    }
+
+    for candidate in candidates.purls.iter().take(sbom_helper::SHOWN) {
+        index += 1;
+        println!(
+            "  {index:>2}) {:<36} {} mappings",
+            candidate.describe(),
+            candidate.mappings
+        );
+        if let Some(warning) = candidate.distro_warning() {
+            println!("      {warning}");
+        }
+    }
+
+    if candidates.purls.len() > sbom_helper::SHOWN {
+        println!(
+            "      ... and {} more purls",
+            candidates.purls.len() - sbom_helper::SHOWN
+        );
+    }
+}
+
 /// Print what a triage session decided.
 fn print_triage(summary: &triage::Summary) {
     if summary.counts.is_empty() {
@@ -614,6 +792,20 @@ mod tests {
         assert_eq!(
             parse_mode(&args(&["triage", "goalkeepr", "--email-dry-run"])).unwrap(),
             Mode::Triage
+        );
+    }
+
+    #[test]
+    fn sbom_is_a_separate_mode() {
+        assert_eq!(
+            parse_mode(&args(&[
+                "sbom",
+                "premade/host.cdx.json",
+                "--config",
+                "scan.toml"
+            ]))
+            .unwrap(),
+            Mode::Sbom
         );
     }
 
